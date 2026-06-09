@@ -13,6 +13,9 @@
 <meta name="theme-color" content="#0f172a">
 <link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Crect width='180' height='180' rx='40' fill='%236366f1'/%3E%3Ctext x='90' y='122' font-size='96' text-anchor='middle' fill='white' font-family='Arial' font-weight='bold'%3EV%3C/text%3E%3C/svg%3E">
 
+<!-- 구글 드라이브 동기화 (Google Identity Services) -->
+<script src="https://accounts.google.com/gsi/client" async defer></script>
+
 <style>
 :root{
   --bg:#0f172a; --bg2:#1e293b; --card:#1e293b; --card2:#334155;
@@ -212,7 +215,21 @@ textarea{resize:vertical;min-height:56px;}
     <!-- ===== 설정/백업 ===== -->
     <section class="view" id="view-settings">
       <div class="opt-group">
-        <h3>데이터 백업</h3>
+        <h3>☁️ 구글 드라이브 동기화</h3>
+        <div class="field"><label>OAuth Client ID</label><input id="cidInput" autocapitalize="off" autocomplete="off" placeholder="xxxxx.apps.googleusercontent.com"></div>
+        <button class="btn sec" id="saveCid">Client ID 저장</button>
+        <button class="btn" id="connectDrive" style="margin-top:10px;">🔗 구글 계정 연결</button>
+        <div class="row" style="margin-top:10px;">
+          <button class="btn sec" id="backupNow">☁️↑ 백업</button>
+          <button class="btn sec" id="restoreNow">☁️↓ 복원</button>
+        </div>
+        <label style="display:flex;align-items:center;gap:10px;margin-top:14px;font-size:14px;color:var(--muted);">
+          <input type="checkbox" id="autoSync" style="width:auto;"> 단어 변경 시 자동 백업
+        </label>
+        <div class="hint" id="driveStatus">미연결 — Client ID 입력 후 연결하세요</div>
+      </div>
+      <div class="opt-group">
+        <h3>데이터 백업 (파일)</h3>
         <button class="btn sec" id="exportBtn">📤 JSON으로 내보내기</button>
         <button class="btn sec" id="exportCsvBtn" style="margin-top:10px;">📊 CSV로 내보내기</button>
         <label class="btn ghost" style="margin-top:10px;text-align:center;display:block;">📥 JSON 가져오기
@@ -252,7 +269,7 @@ let selMode='en2ko-mc';
 
 /* ---------- 저장/로드 ---------- */
 function load(){try{return JSON.parse(localStorage.getItem(STORE))||[];}catch(e){return [];}}
-function save(){localStorage.setItem(STORE,JSON.stringify(words));render();}
+function save(){localStorage.setItem(STORE,JSON.stringify(words));localStorage.setItem(G_LM,Date.now());render();scheduleAuto();}
 function uid(){return Date.now().toString(36)+Math.random().toString(36).slice(2,6);}
 
 /* ---------- 토스트 ---------- */
@@ -560,6 +577,90 @@ document.getElementById('sampleBtn').onclick=()=>{
 };
 document.getElementById('resetStatsBtn').onclick=()=>{if(confirm('정답률 등 학습 통계를 초기화할까요? (단어는 유지)')){words.forEach(w=>{w.correct=0;w.wrong=0;});save();toast('통계 초기화됨');}};
 document.getElementById('clearBtn').onclick=()=>{if(confirm('모든 단어를 삭제합니다. 되돌릴 수 없어요. 계속할까요?')){words=[];save();toast('전체 삭제됨');showView('list');}};
+
+/* ---------- 구글 드라이브 동기화 ---------- */
+const G_CID='vocacard.gclient', G_FID='vocacard.driveFileId', G_LM='vocacard.localMTime', G_LS='vocacard.lastSync', G_AUTO='vocacard.autoSync';
+const DRIVE_FILE='vocacard_backup.json';
+let tokenClient=null, driveToken=null, autoTimer=null;
+
+function gid(){return localStorage.getItem(G_CID)||'';}
+function setDriveStatus(t){const e=document.getElementById('driveStatus');if(e)e.textContent=t;}
+
+document.getElementById('cidInput').value=gid();
+document.getElementById('autoSync').checked=localStorage.getItem(G_AUTO)==='1';
+document.getElementById('saveCid').onclick=()=>{
+  localStorage.setItem(G_CID,document.getElementById('cidInput').value.trim());
+  tokenClient=null;driveToken=null;toast('Client ID 저장됨');setDriveStatus('저장됨 — 연결을 눌러 로그인하세요');
+};
+document.getElementById('autoSync').onchange=e=>{localStorage.setItem(G_AUTO,e.target.checked?'1':'0');if(e.target.checked&&driveToken)drivePush();};
+
+function ensureToken(cb){
+  if(!gid()){toast('먼저 Client ID를 입력·저장하세요');showView('settings');return;}
+  if(!window.google||!google.accounts||!google.accounts.oauth2){toast('구글 스크립트 로딩 중입니다. 잠시 후 다시 시도하세요');return;}
+  if(!tokenClient){
+    tokenClient=google.accounts.oauth2.initTokenClient({
+      client_id:gid(),
+      scope:'https://www.googleapis.com/auth/drive.file',
+      callback:(resp)=>{if(resp&&resp.access_token){driveToken=resp.access_token;setDriveStatus('연결됨 ✓');if(cb)cb();}else{setDriveStatus('로그인 취소/실패');}}
+    });
+  }
+  tokenClient.requestAccessToken({prompt:driveToken?'':'consent'});
+}
+document.getElementById('connectDrive').onclick=()=>ensureToken(()=>syncOnConnect());
+
+async function driveFind(){
+  const q=encodeURIComponent("name='"+DRIVE_FILE+"' and trashed=false");
+  const r=await fetch("https://www.googleapis.com/drive/v3/files?q="+q+"&spaces=drive&fields=files(id,modifiedTime)",{headers:{Authorization:'Bearer '+driveToken}});
+  if(!r.ok)throw new Error('find '+r.status);
+  const j=await r.json();return (j.files&&j.files[0])||null;
+}
+async function drivePush(){
+  if(!driveToken){return ensureToken(()=>drivePush());}
+  try{
+    const fid=localStorage.getItem(G_FID);
+    const boundary='vocacard'+Date.now();
+    const meta=fid?{name:DRIVE_FILE}:{name:DRIVE_FILE,mimeType:'application/json'};
+    const body='--'+boundary+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'+JSON.stringify(meta)+'\r\n--'+boundary+'\r\nContent-Type: application/json\r\n\r\n'+JSON.stringify(words)+'\r\n--'+boundary+'--';
+    const url=fid?('https://www.googleapis.com/upload/drive/v3/files/'+fid+'?uploadType=multipart'):'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart';
+    const r=await fetch(url,{method:fid?'PATCH':'POST',headers:{Authorization:'Bearer '+driveToken,'Content-Type':'multipart/related; boundary='+boundary},body});
+    const j=await r.json();
+    if(j.id){localStorage.setItem(G_FID,j.id);const now=Date.now();localStorage.setItem(G_LS,now);localStorage.setItem(G_LM,now);setDriveStatus('백업 완료 ✓ '+new Date().toLocaleTimeString());return true;}
+    setDriveStatus('백업 실패: '+(j.error&&j.error.message||'알 수 없음'));return false;
+  }catch(e){setDriveStatus('백업 오류: '+e.message);return false;}
+}
+async function drivePull(id){
+  if(!driveToken){return ensureToken(()=>drivePull(id));}
+  try{
+    if(!id){id=localStorage.getItem(G_FID);if(!id){const f=await driveFind();if(!f){toast('드라이브에 백업이 없습니다');return;}id=f.id;}}
+    localStorage.setItem(G_FID,id);
+    const r=await fetch('https://www.googleapis.com/drive/v3/files/'+id+'?alt=media',{headers:{Authorization:'Bearer '+driveToken}});
+    const data=await r.json();
+    if(Array.isArray(data)){words=data;localStorage.setItem(STORE,JSON.stringify(words));const now=Date.now();localStorage.setItem(G_LS,now);localStorage.setItem(G_LM,now);render();setDriveStatus('복원 완료 ✓ '+new Date().toLocaleTimeString());toast('드라이브에서 '+words.length+'개 불러옴');}
+    else{toast('백업 형식 오류');}
+  }catch(e){setDriveStatus('복원 오류: '+e.message);}
+}
+async function syncOnConnect(){
+  try{
+    const remote=await driveFind();
+    const lastSync=+localStorage.getItem(G_LS)||0;
+    const localM=+localStorage.getItem(G_LM)||0;
+    if(remote){
+      localStorage.setItem(G_FID,remote.id);
+      const remoteM=new Date(remote.modifiedTime).getTime();
+      if(words.length===0){await drivePull(remote.id);}
+      else if(remoteM>lastSync+2000 && localM<=lastSync){if(confirm('드라이브에 더 최신 백업이 있습니다. 불러올까요? (이 기기의 현재 데이터는 덮어쓰여요)'))await drivePull(remote.id);else setDriveStatus('연결됨 ✓');}
+      else if(localM>lastSync){await drivePush();}
+      else{setDriveStatus('연결됨 ✓ (이미 최신)');}
+    }else{if(words.length)await drivePush();else setDriveStatus('연결됨 ✓ (백업 없음)');}
+  }catch(e){setDriveStatus('동기화 오류: '+e.message);}
+}
+document.getElementById('backupNow').onclick=()=>drivePush();
+document.getElementById('restoreNow').onclick=()=>{if(confirm('드라이브 백업으로 이 기기 데이터를 덮어쓸까요?'))drivePull();};
+
+function scheduleAuto(){
+  if(localStorage.getItem(G_AUTO)!=='1'||!driveToken)return;
+  clearTimeout(autoTimer);autoTimer=setTimeout(()=>drivePush(),3000);
+}
 
 render();
 </script>
