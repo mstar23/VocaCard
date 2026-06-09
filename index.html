@@ -70,6 +70,13 @@ input,textarea,select{
 }
 input:focus,textarea:focus{border-color:var(--accent);}
 textarea{resize:vertical;min-height:56px;}
+.ac-wrap{position:relative;}
+.ac-list{position:absolute;left:0;right:0;top:calc(100% + 4px);background:var(--card);border:1px solid var(--border);border-radius:12px;z-index:60;overflow:hidden;box-shadow:0 8px 24px rgba(0,0,0,.45);display:none;}
+.ac-list.show{display:block;}
+.ac-item{padding:12px 14px;cursor:pointer;font-size:15px;border-bottom:1px solid var(--border);}
+.ac-item:last-child{border-bottom:none;}
+.ac-item:active{background:var(--card2);}
+.fill-btn{margin-bottom:14px;}
 .btn{
   background:var(--accent);color:#fff;border:none;border-radius:12px;
   padding:14px;font-size:16px;font-weight:700;width:100%;cursor:pointer;font-family:inherit;
@@ -178,11 +185,14 @@ textarea{resize:vertical;min-height:56px;}
 
     <!-- ===== 추가/편집 ===== -->
     <section class="view" id="view-add">
-      <div class="field"><label>단어 (영어) *</label><input id="f-word" autocapitalize="off" placeholder="예: meticulous"></div>
+      <div class="field"><label>단어 (영어) *</label>
+        <div class="ac-wrap"><input id="f-word" autocapitalize="off" autocomplete="off" placeholder="예: meticulous"><div class="ac-list" id="acList"></div></div>
+      </div>
       <div class="field"><label>뜻 (한국어) *</label><input id="f-meaning" placeholder="예: 꼼꼼한, 세심한"></div>
       <div class="field"><label>예문</label><textarea id="f-example" placeholder="예: She is meticulous about details."></textarea></div>
       <div class="field"><label>동의어 (쉼표로 구분)</label><input id="f-syn" autocapitalize="off" placeholder="careful, thorough"></div>
       <div class="field"><label>반의어 (쉼표로 구분)</label><input id="f-ant" autocapitalize="off" placeholder="careless, sloppy"></div>
+      <button class="btn ghost fill-btn" id="fillBtn">🔎 동의어·반의어 자동 채우기</button>
       <button class="btn" id="saveBtn">저장</button>
       <button class="btn ghost sm" id="cancelEdit" style="width:100%;margin-top:10px;display:none;">편집 취소</button>
     </section>
@@ -216,9 +226,7 @@ textarea{resize:vertical;min-height:56px;}
     <section class="view" id="view-settings">
       <div class="opt-group">
         <h3>☁️ 구글 드라이브 동기화</h3>
-        <div class="field"><label>OAuth Client ID</label><input id="cidInput" autocapitalize="off" autocomplete="off" placeholder="xxxxx.apps.googleusercontent.com"></div>
-        <button class="btn sec" id="saveCid">Client ID 저장</button>
-        <button class="btn" id="connectDrive" style="margin-top:10px;">🔗 구글 계정 연결</button>
+        <button class="btn" id="connectDrive">🔗 Google 계정으로 로그인</button>
         <div class="row" style="margin-top:10px;">
           <button class="btn sec" id="backupNow">☁️↑ 백업</button>
           <button class="btn sec" id="restoreNow">☁️↓ 복원</button>
@@ -226,7 +234,7 @@ textarea{resize:vertical;min-height:56px;}
         <label style="display:flex;align-items:center;gap:10px;margin-top:14px;font-size:14px;color:var(--muted);">
           <input type="checkbox" id="autoSync" style="width:auto;"> 단어 변경 시 자동 백업
         </label>
-        <div class="hint" id="driveStatus">미연결 — Client ID 입력 후 연결하세요</div>
+        <div class="hint" id="driveStatus">미연결 — Google 계정으로 로그인하세요</div>
       </div>
       <div class="opt-group">
         <h3>데이터 백업 (파일)</h3>
@@ -353,6 +361,47 @@ window.editWord=id=>{
   showView('add');
 };
 window.delWord=id=>{if(confirm('이 단어를 삭제할까요?')){words=words.filter(x=>x.id!==id);save();toast('삭제되었습니다');}};
+
+/* ---------- 사전 자동완성 / 동의어·반의어 (Datamuse, 키 불필요) ---------- */
+const acList=document.getElementById('acList');
+const fWord=document.getElementById('f-word');
+let acTimer=null;
+async function datamuse(url){const r=await fetch(url);if(!r.ok)throw new Error('http '+r.status);return r.json();}
+function hideAC(){acList.classList.remove('show');acList.innerHTML='';}
+fWord.addEventListener('input',()=>{
+  const v=fWord.value.trim();
+  clearTimeout(acTimer);
+  if(v.length<2){hideAC();return;}
+  acTimer=setTimeout(async()=>{
+    try{
+      const data=await datamuse('https://api.datamuse.com/sug?max=8&s='+encodeURIComponent(v));
+      if(!data.length){hideAC();return;}
+      acList.innerHTML=data.map(d=>'<div class="ac-item">'+esc(d.word)+'</div>').join('');
+      acList.classList.add('show');
+      acList.querySelectorAll('.ac-item').forEach(el=>{el.onclick=()=>{fWord.value=el.textContent;hideAC();fWord.focus();};});
+    }catch(e){hideAC();}
+  },220);
+});
+fWord.addEventListener('blur',()=>setTimeout(hideAC,150));
+document.addEventListener('click',e=>{if(!e.target.closest('.ac-wrap'))hideAC();});
+
+const fillBtn=document.getElementById('fillBtn');
+fillBtn.onclick=async()=>{
+  const w=fWord.value.trim();
+  if(!w){toast('먼저 단어를 입력하세요');return;}
+  const orig=fillBtn.textContent;fillBtn.textContent='불러오는 중…';fillBtn.disabled=true;
+  try{
+    const [syn,ant]=await Promise.all([
+      datamuse('https://api.datamuse.com/words?max=6&rel_syn='+encodeURIComponent(w)),
+      datamuse('https://api.datamuse.com/words?max=6&rel_ant='+encodeURIComponent(w))
+    ]);
+    const sList=syn.map(d=>d.word), aList=ant.map(d=>d.word);
+    if(sList.length)document.getElementById('f-syn').value=sList.join(', ');
+    if(aList.length)document.getElementById('f-ant').value=aList.join(', ');
+    toast((sList.length||aList.length)?('동의어 '+sList.length+' · 반의어 '+aList.length+' 채움'):'결과가 없습니다');
+  }catch(e){toast('불러오기 실패 (네트워크 확인)');}
+  finally{fillBtn.textContent=orig;fillBtn.disabled=false;}
+};
 
 /* ---------- 테스트 모드 선택 ---------- */
 document.querySelectorAll('.mode-card').forEach(c=>{
@@ -579,23 +628,23 @@ document.getElementById('resetStatsBtn').onclick=()=>{if(confirm('정답률 등 
 document.getElementById('clearBtn').onclick=()=>{if(confirm('모든 단어를 삭제합니다. 되돌릴 수 없어요. 계속할까요?')){words=[];save();toast('전체 삭제됨');showView('list');}};
 
 /* ---------- 구글 드라이브 동기화 ---------- */
-const G_CID='vocacard.gclient', G_FID='vocacard.driveFileId', G_LM='vocacard.localMTime', G_LS='vocacard.lastSync', G_AUTO='vocacard.autoSync';
+// ▼▼▼ 이 한 줄만 본인 Client ID로 교체하세요 (공개돼도 안전한 값입니다) ▼▼▼
+const G_CLIENT_ID = "257117992746-4c59vb2t9dlj6jgb1bpsid4vn96hlqp9.apps.googleusercontent.com";
+// ▲▲▲ 예: 1234567890-abc123def456.apps.googleusercontent.com ▲▲▲
+
+const G_FID='vocacard.driveFileId', G_LM='vocacard.localMTime', G_LS='vocacard.lastSync', G_AUTO='vocacard.autoSync';
 const DRIVE_FILE='vocacard_backup.json';
 let tokenClient=null, driveToken=null, autoTimer=null;
 
-function gid(){return localStorage.getItem(G_CID)||'';}
+function gid(){return (G_CLIENT_ID||'').trim();}
+function cidReady(){return gid() && !gid().startsWith('여기에');}
 function setDriveStatus(t){const e=document.getElementById('driveStatus');if(e)e.textContent=t;}
 
-document.getElementById('cidInput').value=gid();
 document.getElementById('autoSync').checked=localStorage.getItem(G_AUTO)==='1';
-document.getElementById('saveCid').onclick=()=>{
-  localStorage.setItem(G_CID,document.getElementById('cidInput').value.trim());
-  tokenClient=null;driveToken=null;toast('Client ID 저장됨');setDriveStatus('저장됨 — 연결을 눌러 로그인하세요');
-};
 document.getElementById('autoSync').onchange=e=>{localStorage.setItem(G_AUTO,e.target.checked?'1':'0');if(e.target.checked&&driveToken)drivePush();};
 
 function ensureToken(cb){
-  if(!gid()){toast('먼저 Client ID를 입력·저장하세요');showView('settings');return;}
+  if(!cidReady()){toast('코드에 Client ID가 설정되지 않았습니다');setDriveStatus('코드의 G_CLIENT_ID 값을 본인 것으로 바꿔주세요');return;}
   if(!window.google||!google.accounts||!google.accounts.oauth2){toast('구글 스크립트 로딩 중입니다. 잠시 후 다시 시도하세요');return;}
   if(!tokenClient){
     tokenClient=google.accounts.oauth2.initTokenClient({
